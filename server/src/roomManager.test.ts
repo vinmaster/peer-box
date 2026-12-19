@@ -403,6 +403,109 @@ describe('RoomManager', () => {
     }
   });
 
+  it('pairs a holding host and holding joiner, then lets the joiner bypass the PIN', () => {
+    const manager = new RoomManager();
+    const host = createMockTransport('p1');
+    const joiner = createMockTransport('p2');
+
+    manager.handleJsonMessage(host, {
+      type: 'create_room',
+      peerName: 'Laptop',
+      transportMode: 'webrtc',
+      pin: '1234',
+    });
+    const created = host.jsonOut[0];
+    if (created?.type !== 'room_created') throw new Error('expected room_created');
+    const { roomCode } = created.room;
+
+    // Joiner holds first, then host holds -> both get pairing_matched
+    manager.handleJsonMessage(joiner, {
+      type: 'start_pairing',
+      role: 'joiner',
+      peerName: 'Phone',
+    });
+    expect(joiner.jsonOut.at(-1)).toBeUndefined();
+
+    manager.handleJsonMessage(host, { type: 'start_pairing', role: 'host' });
+    expect(host.jsonOut.at(-1)).toEqual({
+      type: 'pairing_matched',
+      roomCode,
+      peerName: 'Phone',
+    });
+    expect(joiner.jsonOut.at(-1)).toEqual({ type: 'pairing_matched', roomCode });
+
+    // Joiner joins with no PIN -> succeeds because of the pairing grant
+    manager.handleJsonMessage(joiner, {
+      type: 'join_room',
+      roomCode,
+      peerName: 'Phone',
+    });
+    const joined = joiner.jsonOut.at(-1);
+    expect(joined?.type).toBe('room_joined');
+    if (joined?.type === 'room_joined') {
+      expect(joined.room.peers.some((p) => p.peerId === 'p2')).toBe(true);
+    }
+
+    // Grant is single-use: leaving and rejoining without PIN fails again
+    manager.handleJsonMessage(joiner, { type: 'leave_room' });
+    manager.handleJsonMessage(joiner, {
+      type: 'join_room',
+      roomCode,
+      peerName: 'Phone',
+    });
+    expect(joiner.jsonOut.at(-1)?.type).toBe('pin_required');
+  });
+
+  it('rejects host pairing from non-host peers and drops pairing on stop/disconnect', () => {
+    const manager = new RoomManager();
+    const host = createMockTransport('p1');
+    const guest = createMockTransport('p2');
+    const joiner = createMockTransport('p3');
+
+    manager.handleJsonMessage(host, {
+      type: 'create_room',
+      peerName: 'Host',
+      transportMode: 'webrtc',
+    });
+    const created = host.jsonOut[0];
+    if (created?.type !== 'room_created') throw new Error('expected room_created');
+    const { roomCode } = created.room;
+
+    manager.handleJsonMessage(guest, {
+      type: 'join_room',
+      roomCode,
+      peerName: 'Guest',
+    });
+
+    // Guest is not the host
+    manager.handleJsonMessage(guest, { type: 'start_pairing', role: 'host' });
+    const forbidden = guest.jsonOut.at(-1);
+    expect(forbidden?.type).toBe('error');
+    if (forbidden?.type === 'error') expect(forbidden.code).toBe('FORBIDDEN');
+
+    // Joiner stops holding before host holds -> no match
+    manager.handleJsonMessage(joiner, {
+      type: 'start_pairing',
+      role: 'joiner',
+      peerName: 'Phone',
+    });
+    manager.handleJsonMessage(joiner, { type: 'stop_pairing' });
+    manager.handleJsonMessage(host, { type: 'start_pairing', role: 'host' });
+    expect(host.jsonOut.at(-1)?.type).not.toBe('pairing_matched');
+    expect(joiner.jsonOut.at(-1)?.type).not.toBe('pairing_matched');
+    manager.handleJsonMessage(host, { type: 'stop_pairing' });
+
+    // Joiner disconnects while waiting -> later host hold does not match stale joiner
+    manager.handleJsonMessage(joiner, {
+      type: 'start_pairing',
+      role: 'joiner',
+      peerName: 'Phone',
+    });
+    manager.handleDisconnect(joiner);
+    manager.handleJsonMessage(host, { type: 'start_pairing', role: 'host' });
+    expect(host.jsonOut.at(-1)?.type).not.toBe('pairing_matched');
+  });
+
   it('replaces stale host socket on refresh even when room is at MAX_ROOM_PEERS', () => {
     const manager = new RoomManager();
     const host1 = createMockTransport('p1');

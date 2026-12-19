@@ -194,6 +194,8 @@ export function useSharingRoom() {
   const wsConnecting = ref(false);
   const lastError = ref<string | null>(null);
   const diagnosticNote = ref<string | null>(null);
+  const pairingActive = ref(false);
+  let desiredPairingRole: 'host' | 'joiner' | null = null;
 
   // PIN prompt state when joining a protected room
   const pinPrompt = reactive<{
@@ -476,6 +478,15 @@ export function useSharingRoom() {
         break;
       }
 
+      case 'pairing_matched': {
+        pairingActive.value = false;
+        desiredPairingRole = null;
+        if (!room.value) {
+          void joinRoom(msg.roomCode);
+        }
+        break;
+      }
+
       case 'room_closed': {
         const reasonText =
           msg.reason === 'expired'
@@ -561,14 +572,47 @@ export function useSharingRoom() {
 
   function leaveRoom(): void {
     sendServerJson({ type: 'leave_room' });
+    pairingActive.value = false;
+    desiredPairingRole = null;
     clearStoredHostSession();
     cleanupRoomSession();
   }
 
   function closeRoom(): void {
     sendServerJson({ type: 'close_room' });
+    pairingActive.value = false;
+    desiredPairingRole = null;
     clearStoredHostSession();
     cleanupRoomSession();
+  }
+
+  async function startPairing(role: 'host' | 'joiner'): Promise<void> {
+    if (role === 'host' && (!room.value || !isCreator.value)) return;
+    saveStoredPeerName(peerName.value);
+    desiredPairingRole = role;
+    let socket: WebSocket;
+    try {
+      socket = await ensureSocket();
+    } catch {
+      desiredPairingRole = null;
+      return;
+    }
+    if (desiredPairingRole !== role || socket.readyState !== WebSocket.OPEN) return;
+    pairingActive.value = true;
+    socket.send(
+      JSON.stringify({
+        type: 'start_pairing',
+        role,
+        ...(role === 'joiner' ? { peerName: sanitizePeerName(peerName.value) } : {}),
+      } satisfies ClientToServerMessage),
+    );
+  }
+
+  function stopPairing(): void {
+    desiredPairingRole = null;
+    if (!pairingActive.value) return;
+    pairingActive.value = false;
+    sendServerJson({ type: 'stop_pairing' });
   }
 
   function switchTransport(mode: TransportMode): void {
@@ -1284,6 +1328,9 @@ export function useSharingRoom() {
     leaveRoom,
     closeRoom,
     switchTransport,
+    pairingActive,
+    startPairing,
+    stopPairing,
     retryWebRtc,
     sendTextOrLink,
     sendFiles,

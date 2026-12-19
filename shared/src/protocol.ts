@@ -119,6 +119,14 @@ export type ClientToServerMessage =
       transportMode: TransportMode;
     }
   | {
+      type: 'start_pairing';
+      role: 'host' | 'joiner';
+      peerName?: string;
+    }
+  | {
+      type: 'stop_pairing';
+    }
+  | {
       type: 'rtc_offer';
       toPeerId: string;
       sdp: RtcSessionDescriptionPayload;
@@ -177,6 +185,11 @@ export type ServerToClientMessage =
   | {
       type: 'room_closed';
       reason: 'closed_by_creator' | 'expired' | 'empty';
+    }
+  | {
+      type: 'pairing_matched';
+      roomCode: string;
+      peerName?: string;
     }
   | {
       type: 'rtc_offer';

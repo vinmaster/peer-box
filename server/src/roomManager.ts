@@ -79,6 +79,9 @@ export class RoomManager {
   private readonly rooms = new Map<string, Room>();
   private readonly dormantRooms = new Map<string, DormantRoom>();
   private readonly peerToRoom = new Map<string, string>();
+  private readonly pairingHosts = new Map<string, PeerTransport>();
+  private readonly pairingJoiners = new Map<string, { transport: PeerTransport; peerName: string }>();
+  private readonly pairingGrants = new Map<string, string>();
   private readonly nowFn: () => number;
   private readonly ttlMs: number;
   private readonly dormantHostGraceMs: number;
@@ -118,6 +121,12 @@ export class RoomManager {
         break;
       case 'switch_transport':
         this.switchTransport(transport, msg.transportMode, now);
+        break;
+      case 'start_pairing':
+        this.startPairing(transport, msg, now);
+        break;
+      case 'stop_pairing':
+        this.stopPairing(transport.id);
         break;
       case 'rtc_offer':
         this.relaySignaling(transport, msg.toPeerId, {
@@ -296,12 +305,102 @@ export class RoomManager {
     });
   }
 
+  private startPairing(
+    transport: PeerTransport,
+    msg: Extract<ClientToServerMessage, { type: 'start_pairing' }>,
+    now: number,
+  ): void {
+    this.stopPairing(transport.id);
+
+    if (msg.role === 'host') {
+      const room = this.getPeerRoom(transport.id, now);
+      const self = room?.peers.get(transport.id);
+      if (!room || !self) {
+        transport.sendJson({
+          type: 'error',
+          code: 'NOT_IN_ROOM',
+          message: 'You are not in an active room.',
+        });
+        return;
+      }
+      if (!self.isCreator) {
+        transport.sendJson({
+          type: 'error',
+          code: 'FORBIDDEN',
+          message: 'Only the room host can start pairing.',
+        });
+        return;
+      }
+      this.pairingHosts.set(transport.id, transport);
+    } else if (msg.role === 'joiner') {
+      this.pairingJoiners.set(transport.id, {
+        transport,
+        peerName: sanitizePeerName(msg.peerName),
+      });
+    } else {
+      transport.sendJson({
+        type: 'error',
+        code: 'INVALID_MESSAGE',
+        message: 'Invalid pairing role.',
+      });
+      return;
+    }
+
+    this.matchPairing(now);
+  }
+
+  private stopPairing(peerId: string): void {
+    this.pairingHosts.delete(peerId);
+    this.pairingJoiners.delete(peerId);
+    this.pairingGrants.delete(peerId);
+  }
+
+  private matchPairing(now: number): void {
+    for (const [hostId, hostTransport] of [...this.pairingHosts.entries()]) {
+      if (this.pairingJoiners.size === 0) return;
+
+      const room = this.getPeerRoom(hostId, now);
+      const hostPeer = room?.peers.get(hostId);
+      if (!room || !hostPeer?.isCreator) {
+        this.pairingHosts.delete(hostId);
+        continue;
+      }
+
+      if (room.peers.size >= MAX_ROOM_PEERS) {
+        this.pairingHosts.delete(hostId);
+        hostTransport.sendJson({
+          type: 'error',
+          code: 'ROOM_FULL',
+          message: `Room is full (max ${MAX_ROOM_PEERS} devices).`,
+        });
+        continue;
+      }
+
+      const [joinerId, joiner] = [...this.pairingJoiners.entries()][0]!;
+      this.pairingJoiners.delete(joinerId);
+      this.pairingHosts.delete(hostId);
+      this.pairingGrants.set(joinerId, room.code);
+
+      hostTransport.sendJson({
+        type: 'pairing_matched',
+        roomCode: room.code,
+        peerName: joiner.peerName,
+      });
+      joiner.transport.sendJson({
+        type: 'pairing_matched',
+        roomCode: room.code,
+      });
+    }
+  }
+
   private joinRoom(
     transport: PeerTransport,
     msg: Extract<ClientToServerMessage, { type: 'join_room' }>,
     now: number,
   ): void {
     const roomCode = normalizeRoomCode(msg.roomCode);
+    const hasPairingGrant = this.pairingGrants.get(transport.id) === roomCode;
+    this.pairingGrants.delete(transport.id);
     let room = this.rooms.get(roomCode);
     if (!room) {
       const dormant = this.dormantRooms.get(roomCode);
@@ -365,7 +464,7 @@ export class RoomManager {
       return;
     }
 
-    if (!isHostReclaim && room.pinHash && room.pinSalt) {
+    if (!isHostReclaim && !hasPairingGrant && room.pinHash && room.pinSalt) {
       const attemptState = room.pinAttempts.get(transport.clientKey);
       if (attemptState && attemptState.lockoutUntil > now) {
         const retryAfterSec = Math.ceil((attemptState.lockoutUntil - now) / 1000);
@@ -470,6 +569,7 @@ export class RoomManager {
   }
 
   private leaveRoom(transport: PeerTransport, options?: { allowDormant?: boolean }): void {
+    this.stopPairing(transport.id);
     const roomCode = this.peerToRoom.get(transport.id);
     if (!roomCode) return;
 

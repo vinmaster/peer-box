@@ -1,14 +1,57 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import QRCode from 'qrcode';
-import { Check, Copy, Maximize2, QrCode, X } from 'lucide-vue-next';
+import { Check, Copy, Hand, Maximize2, QrCode, X } from 'lucide-vue-next';
 import { copyTextWithFallback } from '../utils/device';
 
 const props = defineProps<{
   roomCode: string;
   shareUrl: string;
   hasPin: boolean;
+  isHost?: boolean;
+  pairingActive?: boolean;
 }>();
+
+const emit = defineEmits<{
+  (e: 'start-pairing'): void;
+  (e: 'stop-pairing'): void;
+}>();
+
+const holdingPair = ref(false);
+let holdTimer: ReturnType<typeof setTimeout> | null = null;
+
+function startHoldPair(e: Event): void {
+  e.preventDefault();
+  if (holdingPair.value) return;
+  holdingPair.value = true;
+  holdTimer = setTimeout(() => {
+    holdTimer = null;
+    if (holdingPair.value) emit('start-pairing');
+  }, 200);
+}
+
+function stopHoldPair(): void {
+  if (holdTimer) {
+    clearTimeout(holdTimer);
+    holdTimer = null;
+  }
+  if (!holdingPair.value) return;
+  holdingPair.value = false;
+  emit('stop-pairing');
+}
+
+onMounted(() => {
+  window.addEventListener('pointerup', stopHoldPair);
+  window.addEventListener('pointercancel', stopHoldPair);
+  window.addEventListener('blur', stopHoldPair);
+});
+
+onBeforeUnmount(() => {
+  stopHoldPair();
+  window.removeEventListener('pointerup', stopHoldPair);
+  window.removeEventListener('pointercancel', stopHoldPair);
+  window.removeEventListener('blur', stopHoldPair);
+});
 
 const qrDataUrl = ref('');
 const copiedCode = ref(false);
@@ -119,6 +162,23 @@ async function copyLink() {
           <Check v-if="copiedUrl" class="h-4 w-4 text-emerald-500" />
           <Copy v-else class="h-4 w-4" />
           {{ copiedUrl ? 'Invite Link Copied!' : 'Copy Invite Link' }}
+        </button>
+
+        <button
+          v-if="isHost"
+          type="button"
+          class="inline-flex min-h-10 w-full touch-none items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition select-none"
+          :class="
+            pairingActive || holdingPair
+              ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+          "
+          aria-label="Hold to Pair"
+          @pointerdown="startHoldPair"
+          @contextmenu.prevent
+        >
+          <Hand class="h-4 w-4" />
+          {{ pairingActive ? 'Waiting for joiner…' : 'Hold to Pair' }}
         </button>
       </div>
     </div>

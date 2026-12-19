@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type { TransportMode } from '@sharing/shared';
 import {
   Clock,
+  Hand,
   HardDrive,
   Laptop,
   Lock,
@@ -48,6 +49,9 @@ const {
   leaveRoom,
   closeRoom,
   switchTransport,
+  pairingActive,
+  startPairing,
+  stopPairing,
   retryWebRtc,
   sendTextOrLink,
   sendFiles,
@@ -101,6 +105,42 @@ function cancelPinPrompt() {
   pinPrompt.required = false;
   pinPrompt.roomCode = '';
 }
+
+const holdingToJoin = ref(false);
+let joinHoldTimer: ReturnType<typeof setTimeout> | null = null;
+
+function startJoinHold(e: Event): void {
+  e.preventDefault();
+  if (holdingToJoin.value) return;
+  holdingToJoin.value = true;
+  joinHoldTimer = setTimeout(() => {
+    joinHoldTimer = null;
+    if (holdingToJoin.value) void startPairing('joiner');
+  }, 200);
+}
+
+function stopJoinHold(): void {
+  if (joinHoldTimer) {
+    clearTimeout(joinHoldTimer);
+    joinHoldTimer = null;
+  }
+  if (!holdingToJoin.value) return;
+  holdingToJoin.value = false;
+  stopPairing();
+}
+
+onMounted(() => {
+  window.addEventListener('pointerup', stopJoinHold);
+  window.addEventListener('pointercancel', stopJoinHold);
+  window.addEventListener('blur', stopJoinHold);
+});
+
+onBeforeUnmount(() => {
+  stopJoinHold();
+  window.removeEventListener('pointerup', stopJoinHold);
+  window.removeEventListener('pointercancel', stopJoinHold);
+  window.removeEventListener('blur', stopJoinHold);
+});
 
 function goHome() {
   if (room.value) {
@@ -414,13 +454,34 @@ onMounted(() => {
                   </div>
                 </div>
 
-                <button
-                  type="submit"
-                  :disabled="!joinCode.trim()"
-                  class="mt-6 min-h-12 w-full rounded-2xl bg-emerald-600 px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  Join Room
-                </button>
+                <div class="mt-6 space-y-3">
+                  <button
+                    type="button"
+                    class="inline-flex min-h-11 w-full touch-none items-center justify-center gap-2 rounded-2xl border px-5 py-2.5 text-sm font-semibold transition select-none"
+                    :class="
+                      pairingActive || holdingToJoin
+                        ? 'border-indigo-500 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+                    "
+                    aria-label="Hold to Pair with host"
+                    @pointerdown="startJoinHold"
+                    @contextmenu.prevent
+                  >
+                    <Hand class="h-4 w-4" />
+                    {{ pairingActive ? 'Searching for host…' : 'Hold to Pair with Host' }}
+                  </button>
+                  <p class="text-center text-[11px] text-slate-500 dark:text-slate-400">
+                    Hold this button while the host holds theirs to join automatically.
+                  </p>
+
+                  <button
+                    type="submit"
+                    :disabled="!joinCode.trim()"
+                    class="min-h-12 w-full rounded-2xl bg-emerald-600 px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Join Room
+                  </button>
+                </div>
               </form>
             </section>
           </div>
@@ -465,6 +526,10 @@ onMounted(() => {
               :room-code="room.roomCode"
               :share-url="shareUrl"
               :has-pin="room.hasPin"
+              :is-host="isCreator"
+              :pairing-active="pairingActive"
+              @start-pairing="startPairing('host')"
+              @stop-pairing="stopPairing()"
             />
 
             <TransportSwitcher
